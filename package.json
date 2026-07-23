@@ -1,0 +1,11 @@
+{
+  "name": "pi-queue",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi package: /queue fires queued prompts one at a time when the agent is fully idle, with a manager popup and an above-editor widget.",
+  "keywords": ["pi-package", "pi-queue", "queue", "tasks"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
