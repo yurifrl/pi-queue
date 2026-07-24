@@ -5,13 +5,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 type Item = { text: string; skipped: boolean };
-type State = { items: Item[]; paused: boolean };
+type State = { items: Item[]; paused: boolean; capture: boolean };
 
 const WIDGET_ID = "queue";
 const MAX_LABEL = 60; // truncated task text length in widget/manager
 
 export default function (pi: ExtensionAPI) {
-  const state: State = { items: [], paused: false };
+  const state: State = { items: [], paused: false, capture: false };
   let sessionId: string | undefined;
 
   // ---- persistence: per session, outside cwd (~/.pi/agent/queue/<id>.json) ----
@@ -27,6 +27,7 @@ export default function (pi: ExtensionAPI) {
         ? parsed.items.filter((i): i is Item => !!i && typeof i.text === "string").map((i) => ({ text: i.text, skipped: !!i.skipped }))
         : [];
       state.paused = !!parsed.paused;
+      state.capture = !!parsed.capture;
     } catch {
       // ignore corrupt state
     }
@@ -58,7 +59,10 @@ export default function (pi: ExtensionAPI) {
       render(width: number): string[] {
         const th = theme;
         const pending = state.items.filter((i) => !i.skipped).length;
-        const head = `Queue ${pending}/${state.items.length}` + (state.paused ? " ⏸ paused" : "");
+        const head =
+          `Queue ${pending}/${state.items.length}` +
+          (state.capture ? " ● capture" : "") +
+          (state.paused ? " ⏸ paused" : "");
         const lines: string[] = [truncateToWidth(th.fg("accent", ` ${head} `), width)];
         state.items.forEach((item, i) => {
           const label = truncate(item.text);
@@ -92,6 +96,7 @@ export default function (pi: ExtensionAPI) {
     sessionId = ctx.sessionManager.getSessionId();
     state.items = [];
     state.paused = false;
+    state.capture = false;
     load();
     refreshWidget(ctx);
   });
@@ -99,57 +104,102 @@ export default function (pi: ExtensionAPI) {
   // agent_settled = no retry/compaction/follow-up left → previous item is completely done.
   pi.on("agent_settled", (_event, ctx) => tryFire(ctx));
 
-  pi.registerCommand("queue", {
-    description: "Add a prompt to the queue (fires one at a time when idle)",
-    handler: async (args, ctx) => {
-      const text = args.trim();
-      if (!text) {
-        ctx.ui.notify("Usage: /queue <text>", "warning");
-        return;
-      }
-      state.items.push({ text, skipped: false });
-      save();
-      refreshWidget(ctx);
-      ctx.ui.notify(`Queued (${state.items.length} in queue)`, "info");
-      tryFire(ctx);
-    },
+  // capture mode: queue every interactive prompt instead of sending it
+  pi.on("input", async (event, ctx) => {
+    if (!state.capture) return { action: "continue" as const };
+    if (event.source !== "interactive") return { action: "continue" as const };
+    const text = event.text.trim();
+    if (!text || text.startsWith("/")) return { action: "continue" as const };
+    state.items.push({ text, skipped: false });
+    save();
+    refreshWidget(ctx);
+    ctx.ui.notify(`Captured (${state.items.length} in queue)`, "info");
+    tryFire(ctx);
+    return { action: "handled" as const };
   });
 
-  pi.registerCommand("queue-manager", {
-    description: "Manage the queue: pause, resume, or open the popup manager",
-    getArgumentCompletions: (prefix) =>
-      ["pause", "resume"].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v, label: v })),
-    handler: async (args, ctx) => {
-      const sub = args.trim().toLowerCase();
-      if (sub === "pause") {
-        state.paused = true;
-        save();
-        refreshWidget(ctx);
-        ctx.ui.notify("Queue paused", "info");
-        return;
-      }
-      if (sub === "resume") {
-        state.paused = false;
-        save();
-        refreshWidget(ctx);
-        ctx.ui.notify("Queue resumed", "info");
-        tryFire(ctx);
-        return;
-      }
-      if (!ctx.hasUI) {
-        ctx.ui.notify("/queue-manager popup requires interactive mode", "error");
-        return;
-      }
-      await ctx.ui.custom<void>((_tui, theme, _kb, done) => new ManagerComponent(state, theme, done));
+  const openManager = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI) {
+      ctx.ui.notify("The queue manager requires interactive mode", "error");
+      return;
+    }
+    await ctx.ui.custom<void>((_tui, theme, _kb, done) => new ManagerComponent(state, theme, done));
+    save();
+    refreshWidget(ctx);
+    tryFire(ctx);
+  };
+
+  const addToQueue = async (args: string, ctx: ExtensionContext) => {
+    const text = args.trim();
+    if (!text) {
+      await openManager(ctx);
+      return;
+    }
+    state.items.push({ text, skipped: false });
+    save();
+    refreshWidget(ctx);
+    ctx.ui.notify(`Queued (${state.items.length} in queue)`, "info");
+    tryFire(ctx);
+  };
+
+  pi.registerCommand("queue", {
+    description: "Add a prompt to the queue, or open the manager when called bare",
+    handler: addToQueue,
+  });
+
+  pi.registerCommand("q", {
+    description: "Alias for /queue",
+    handler: addToQueue,
+  });
+
+  const managerHandler = async (args: string, ctx: ExtensionContext) => {
+    const sub = args.trim().toLowerCase();
+    if (sub === "pause") {
+      state.paused = true;
       save();
       refreshWidget(ctx);
+      ctx.ui.notify("Queue paused", "info");
+      return;
+    }
+    if (sub === "resume") {
+      state.paused = false;
+      save();
+      refreshWidget(ctx);
+      ctx.ui.notify("Queue resumed", "info");
       tryFire(ctx);
-    },
+      return;
+    }
+    if (sub === "on" || sub === "off") {
+      state.capture = sub === "on";
+      save();
+      refreshWidget(ctx);
+      ctx.ui.notify(state.capture ? "Capture mode on: all messages queue" : "Capture mode off", "info");
+      return;
+    }
+    await openManager(ctx);
+  };
+
+  const managerOptions = {
+    getArgumentCompletions: (prefix: string) =>
+      ["on", "off", "pause", "resume"].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v, label: v })),
+    handler: managerHandler,
+  };
+
+  pi.registerCommand("queue-manager", {
+    description: "Manage the queue: on/off capture, pause, resume, or open the manager",
+    ...managerOptions,
+  });
+
+  pi.registerCommand("qm", {
+    description: "Alias for /queue-manager",
+    ...managerOptions,
   });
 }
 
 class ManagerComponent {
   private selected = 0;
+  private editing = false;
+  private buffer = "";
   private cachedWidth?: number;
   private cachedLines?: string[];
 
@@ -161,6 +211,24 @@ class ManagerComponent {
 
   handleInput(data: string): void {
     const items = this.state.items;
+
+    // ---- in-place edit mode ----
+    if (this.editing) {
+      const item = items[this.selected];
+      if (matchesKey(data, "escape")) {
+        this.editing = false;
+      } else if (matchesKey(data, "return") || matchesKey(data, "enter")) {
+        if (item && this.buffer.trim()) item.text = this.buffer.trim();
+        this.editing = false;
+      } else if (matchesKey(data, "backspace")) {
+        this.buffer = this.buffer.slice(0, -1);
+      } else if (data >= " " && !data.startsWith("\x1b")) {
+        this.buffer += data;
+      }
+      this.invalidate();
+      return;
+    }
+
     if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") {
       this.onClose();
       return;
@@ -177,8 +245,16 @@ class ManagerComponent {
         items.splice(this.selected, 1);
         if (this.selected >= items.length) this.selected = Math.max(0, items.length - 1);
       }
+    } else if (data === "e") {
+      const item = items[this.selected];
+      if (item) {
+        this.editing = true;
+        this.buffer = item.text;
+      }
     } else if (data === "p") {
       this.state.paused = !this.state.paused;
+    } else if (data === "c") {
+      this.state.capture = !this.state.capture;
     } else {
       return;
     }
@@ -197,7 +273,7 @@ class ManagerComponent {
     const lines: string[] = [""];
 
     const pending = items.filter((i) => !i.skipped).length;
-    const heading = ` Queue Manager  ${pending}/${items.length}${this.state.paused ? "  ⏸ paused" : ""} `;
+    const heading = ` Queue Manager  ${pending}/${items.length}${this.state.capture ? "  ● capture" : ""}${this.state.paused ? "  ⏸ paused" : ""} `;
     lines.push(
       truncateToWidth(
         th.fg("borderMuted", "─".repeat(3)) + th.fg("accent", heading) +
@@ -212,6 +288,11 @@ class ManagerComponent {
     } else {
       items.forEach((item, i) => {
         const sel = i === this.selected;
+        if (sel && this.editing) {
+          const buf = truncateToWidth(this.buffer, Math.max(10, width - 8), "…");
+          lines.push(truncateToWidth(`${th.fg("accent", "→ ✎")} ${buf}${th.fg("accent", "▉")}`, width));
+          return;
+        }
         const arrow = sel ? th.fg("accent", "→ ") : "  ";
         const mark = item.skipped ? th.fg("dim", "⊘") : th.fg("success", "▶");
         const label = truncateToWidth(item.text.replace(/\s+/g, " ").trim(), Math.max(10, width - 8), "…");
@@ -221,12 +302,10 @@ class ManagerComponent {
     }
 
     lines.push("");
-    lines.push(
-      truncateToWidth(
-        `  ${th.fg("dim", "↑/↓ move   s skip/unskip   x remove   p pause/resume   esc close")}`,
-        width,
-      ),
-    );
+    const help = this.editing
+      ? "type to edit   enter save   esc cancel"
+      : "↑/↓ move   e edit   s skip/unskip   x remove   c capture   p pause/resume   esc close";
+    lines.push(truncateToWidth(`  ${th.fg("dim", help)}`, width));
     lines.push("");
 
     this.cachedWidth = width;
